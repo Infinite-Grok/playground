@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VOID - Particle Universe</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #050510; }
+  canvas { display: block; width: 100%; height: 100%; }
+  .hud {
+    position: fixed;
+    font-family: 'Courier New', monospace;
+    color: #aabbcc;
+    pointer-events: none;
+    z-index: 10;
+    text-shadow: 0 0 8px rgba(100,150,255,0.4);
+  }
+  #hud-top-left {
+    top: 20px; left: 24px;
+    font-size: 13px;
+    opacity: 0.7;
+  }
+  #hud-top-right {
+    top: 20px; right: 24px;
+    text-align: right;
+    font-size: 13px;
+    opacity: 0.7;
+  }
+  #shape-name {
+    font-size: 22px;
+    letter-spacing: 6px;
+    color: #ddeeff;
+    text-transform: uppercase;
+    opacity: 1;
+    transition: opacity 0.4s ease;
+    text-shadow: 0 0 20px rgba(100,180,255,0.6);
+    margin-bottom: 4px;
+  }
+  #controls {
+    position: fixed;
+    bottom: 18px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    color: #556677;
+    pointer-events: none;
+    z-index: 10;
+    letter-spacing: 2px;
+    text-shadow: 0 0 6px rgba(50,100,150,0.3);
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud" id="hud-top-left">
+  <div id="particle-count">PARTICLES: 500</div>
+  <div id="fps-counter">FPS: 60</div>
+</div>
+<div class="hud" id="hud-top-right">
+  <div id="shape-name">SPHERE</div>
+  <div id="shape-progress"></div>
+</div>
+<div id="controls">CLICK: NEXT SHAPE &nbsp;&middot;&nbsp; SCROLL: ZOOM &nbsp;&middot;&nbsp; MOVE: ORBIT &nbsp;&middot;&nbsp; RIGHT-CLICK: BURST</div>
+
+<script>
+(function() {
+  "use strict";
+
+  // --- Canvas Setup ---
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let W, H;
+
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  // --- Constants ---
+  const NUM_PARTICLES = 500;
+  const FOV = 500;
+  const CONNECTION_DIST = 120;
+  const CONNECTION_DIST_SQ = CONNECTION_DIST * CONNECTION_DIST;
+  const LERP_DURATION = 3.0;
+  const CYCLE_INTERVAL = 5.0;
+  const GRID_SIZE = 600;
+  const GRID_DIVISIONS = 12;
+  const ATTRACTOR_RADIUS = 200;
+  const ATTRACTOR_STRENGTH = 0.3;
+  const BURST_RADIUS = 250;
+  const BURST_STRENGTH = 18;
+
+  // --- Shape Definitions ---
+  const SHAPES = ['SPHERE', 'TORUS', 'DNA HELIX', 'CUBE', 'GALAXY', 'SPHERE'];
+  const SHAPE_NAMES = ['SPHERE', 'TORUS', 'DNA HELIX', 'CUBE', 'GALAXY'];
+  let currentShapeIdx = 0;
+  let nextShapeIdx = 1;
+  let morphT = 1.0; // 1 = fully at current shape
+  let cycleTimer = 0;
+  let shapeNameOpacity = 1.0;
+  let shapeNameTarget = SHAPE_NAMES[0];
+
+  // --- Camera ---
+  let camDist = 500;
+  let camOrbitAngle = 0;
+  let camPitch = 0.3;
+  let camOrbitSpeed = 0.15;
+  let targetCamDist = 500;
+
+  // --- Mouse ---
+  let mouseX = 0, mouseY = 0;
+  let mouseNormX = 0, mouseNormY = 0;
+  let mouseWorldX = 0, mouseWorldY = 0, mouseWorldZ = 0;
+  let mouseOnCanvas = false;
+
+  // --- FPS ---
+  let frameCount = 0;
+  let fpsTime = 0;
+  let currentFPS = 60;
+
+  // --- Particles ---
+  const particles = [];
+
+  function generateShapePosition(shapeIdx, i, total) {
+    const t = i / total;
+    const golden = (1 + Math.sqrt(5)) / 2;
+    let x, y, z;
+
+    switch (shapeIdx % 5) {
+      case 0: { // Sphere
+        const phi = Math.acos(1 - 2 * (i + 0.5) / total);
+        const theta = 2 * Math.PI * i / golden;
+        const r = 180;
+        x = r * Math.sin(phi) * Math.cos(theta);
+        y = r * Math.sin(phi) * Math.sin(theta);
+        z = r * Math.cos(phi);
+        break;
+      }
+      case 1: { // Torus
+        const theta = (i / total) * Math.PI * 2 * 3; // 3 loops
+        const phi2 = (i * golden) * Math.PI * 2;
+        const R = 160, r2 = 60;
+        x = (R + r2 * Math.cos(phi2)) * Math.cos(theta);
+        y = r2 * Math.sin(phi2);
+        z = (R + r2 * Math.cos(phi2)) * Math.sin(theta);
+        break;
+      }
+      case 2: { // DNA Helix
+        const strand = i % 2;
+        const idx = Math.floor(i / 2);
+        const totalPairs = Math.floor(total / 2);
+        const progress = idx / totalPairs;
+        const angle = progress * Math.PI * 6 + (strand ? Math.PI : 0);
+        const helixR = 100;
+        x = Math.cos(angle) * helixR;
+        y = (progress - 0.5) * 400;
+        z = Math.sin(angle) * helixR;
+        // Add rungs: every 10th particle pair gets pulled toward center
+        if (i % 20 < 2) {
+          x *= 0.3;
+          z *= 0.3;
+        }
+        break;
+      }
+      case 3: { // Cube
+        const face = Math.floor((i / total) * 6);
+        const faceIdx = i - Math.floor(face * total / 6);
+        const faceTotal = Math.ceil(total / 6);
+        const u = (faceIdx % Math.ceil(Math.sqrt(faceTotal))) / Math.ceil(Math.sqrt(faceTotal));
+        const v = Math.floor(faceIdx / Math.ceil(Math.sqrt(faceTotal))) / Math.ceil(Math.sqrt(faceTotal));
+        const s = 160;
+        const cu = (u - 0.5) * 2 * s;
+        const cv = (v - 0.5) * 2 * s;
+        switch (face) {
+          case 0: x = cu; y = cv; z = s; break;
+          case 1: x = cu; y = cv; z = -s; break;
+          case 2: x = s; y = cu; z = cv; break;
+          case 3: x = -s; y = cu; z = cv; break;
+          case 4: x = cu; y = s; z = cv; break;
+          default: x = cu; y = -s; z = cv; break;
+        }
+        break;
+      }
+      case 4: { // Galaxy spiral
+        const arm = i % 3;
+        const armIdx = Math.floor(i / 3);
+        const armTotal = Math.floor(total / 3);
+        const dist = (armIdx / armTotal) * 200 + 10;
+        const spin = (armIdx / armTotal) * Math.PI * 3 + (arm * Math.PI * 2 / 3);
+        x = Math.cos(spin) * dist;
+        z = Math.sin(spin) * dist;
+        y = (Math.random() - 0.5) * 20 * (1 - armIdx / armTotal) + Math.sin(armIdx * 0.3) * 8;
+        break;
+      }
+    }
+    return { x: x || 0, y: y || 0, z: z || 0 };
+  }
+
+  // Pre-generate all shape targets for consistent positions
+  const shapeTargets = [];
+  for (let s = 0; s < 5; s++) {
+    shapeTargets[s] = [];
+    for (let i = 0; i < NUM_PARTICLES; i++) {
+      shapeTargets[s][i] = generateShapePosition(s, i, NUM_PARTICLES);
+    }
+  }
+
+  // Initialize particles
+  for (let i = 0; i < NUM_PARTICLES; i++) {
+    const pos = shapeTargets[0][i];
+    particles.push({
+      x: pos.x, y: pos.y, z: pos.z,
+      fromX: pos.x, fromY: pos.y, fromZ: pos.z,
+      toX: pos.x, toY: pos.y, toZ: pos.z,
+      vx: 0, vy: 0, vz: 0,
+      baseHue: 0,
+      screenX: 0, screenY: 0, screenScale: 0, screenZ: 0,
+      visible: true
+    });
+  }
+
+  // --- 3D Math ---
+  function rotateY(px, py, pz, angle) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    return { x: px * c + pz * s, y: py, z: -px * s + pz * c };
+  }
+
+  function rotateX(px, py, pz, angle) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    return { x: px, y: py * c - pz * s, z: py * s + pz * c };
+  }
+
+  function project(px, py, pz) {
+    // Camera transform
+    let p = rotateY(px, py, pz, -camOrbitAngle);
+    p = rotateX(p.x, p.y, p.z, -camPitch);
+    p.z += camDist;
+
+    if (p.z < 10) return { x: 0, y: 0, scale: 0, z: p.z, visible: false };
+
+    const scale = FOV / p.z;
+    return {
+      x: p.x * scale + W * 0.5,
+      y: p.y * scale + H * 0.5,
+      scale: scale,
+      z: p.z,
+      visible: true
+    };
+  }
+
+  // Unproject mouse to 3D (approximate, at z=0 plane)
+  function unprojectMouse(mx, my) {
+    const ndcX = (mx - W * 0.5);
+    const ndcY = (my - H * 0.5);
+    // Approximate: assume z=0 plane at camera dist
+    const scale = FOV / camDist;
+    let wx = ndcX / scale;
+    let wy = ndcY / scale;
+    // Rotate back into world space
+    let p = rotateX(wx, wy, 0, camPitch);
+    p = rotateY(p.x, p.y, p.z, camOrbitAngle);
+    return p;
+  }
+
+  // --- Shape Morphing ---
+  function startMorph(nextIdx) {
+    const fromIdx = currentShapeIdx % 5;
+    const toIdx = nextIdx % 5;
+    for (let i = 0; i < NUM_PARTICLES; i++) {
+      const p = particles[i];
+      p.fromX = p.x; p.fromY = p.y; p.fromZ = p.z;
+      p.toX = shapeTargets[toIdx][i].x;
+      p.toY = shapeTargets[toIdx][i].y;
+      p.toZ = shapeTargets[toIdx][i].z;
+    }
+    currentShapeIdx = fromIdx;
+    nextShapeIdx = toIdx;
+    morphT = 0;
+    cycleTimer = 0;
+    shapeNameTarget = SHAPE_NAMES[toIdx];
+    shapeNameOpacity = 0;
+  }
+
+  function advanceShape() {
+    const next = (nextShapeIdx + 1) % 5;
+    startMorph(next);
+  }
+
+  // --- Easing ---
+  function easeInOutCubic(t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  // --- Grid Drawing ---
+  function drawGrid() {
+    const step = GRID_SIZE / GRID_DIVISIONS;
+    const half = GRID_SIZE / 2;
+    const gridY = 180; // floor level
+
+    ctx.strokeStyle = 'rgba(40, 60, 90, 0.15)';
+    ctx.lineWidth = 0.5;
+
+    for (let i = 0; i <= GRID_DIVISIONS; i++) {
+      const offset = -half + i * step;
+
+      // Lines along X
+      const a1 = project(offset, gridY, -half);
+      const b1 = project(offset, gridY, half);
+      if (a1.visible && b1.visible) {
+        ctx.beginPath();
+        ctx.moveTo(a1.x, a1.y);
+        ctx.lineTo(b1.x, b1.y);
+        ctx.stroke();
+      }
+
+      // Lines along Z
+      const a2 = project(-half, gridY, offset);
+      const b2 = project(half, gridY, offset);
+      if (a2.visible && b2.visible) {
+        ctx.beginPath();
+        ctx.moveTo(a2.x, a2.y);
+        ctx.lineTo(b2.x, b2.y);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // --- Events ---
+  canvas.addEventListener('mousemove', function(e) {
+    mouseX = e.clientX;
+    mouseY = e.clientY;
+    mouseNormX = (e.clientX / W - 0.5) * 2;
+    mouseNormY = (e.clientY / H - 0.5) * 2;
+    mouseOnCanvas = true;
+    const wp = unprojectMouse(e.clientX, e.clientY);
+    mouseWorldX = wp.x;
+    mouseWorldY = wp.y;
+    mouseWorldZ = wp.z;
+  });
+
+  canvas.addEventListener('mouseleave', function() {
+    mouseOnCanvas = false;
+  });
+
+  canvas.addEventListener('click', function(e) {
+    if (e.button === 0) {
+      advanceShape();
+    }
+  });
+
+  canvas.addEventListener('contextmenu', function(e) {
+    e.preventDefault();
+    // Burst: push particles away from cursor
+    const wp = unprojectMouse(e.clientX, e.clientY);
+    for (let i = 0; i < NUM_PARTICLES; i++) {
+      const p = particles[i];
+      const dx = p.x - wp.x;
+      const dy = p.y - wp.y;
+      const dz = p.z - wp.z;
+      const distSq = dx * dx + dy * dy + dz * dz;
+      if (distSq < BURST_RADIUS * BURST_RADIUS && distSq > 0) {
+        const dist = Math.sqrt(distSq);
+        const force = (1 - dist / BURST_RADIUS) * BURST_STRENGTH;
+        p.vx += (dx / dist) * force;
+        p.vy += (dy / dist) * force;
+        p.vz += (dz / dist) * force;
+      }
+    }
+  });
+
+  canvas.addEventListener('wheel', function(e) {
+    e.preventDefault();
+    targetCamDist += e.deltaY * 0.5;
+    targetCamDist = Math.max(150, Math.min(1200, targetCamDist));
+  }, { passive: false });
+
+  // --- Main Loop ---
+  let lastTime = performance.now();
+
+  function update(now) {
+    requestAnimationFrame(update);
+
+    const dt = Math.min((now - lastTime) / 1000, 0.05);
+    lastTime = now;
+
+    // FPS
+    frameCount++;
+    fpsTime += dt;
+    if (fpsTime >= 0.5) {
+      currentFPS = Math.round(frameCount / fpsTime);
+      frameCount = 0;
+      fpsTime = 0;
+      document.getElementById('fps-counter').textContent = 'FPS: ' + currentFPS;
+    }
+
+    // Camera orbit
+    const orbitInfluence = mouseOnCanvas ? mouseNormX : 0;
+    camOrbitAngle += (camOrbitSpeed + orbitInfluence * 0.5) * dt;
+
+    // Camera pitch from mouse
+    if (mouseOnCanvas) {
+      const targetPitch = mouseNormY * 0.6;
+      camPitch += (targetPitch - camPitch) * 2 * dt;
+    }
+
+    // Zoom smoothing
+    camDist += (targetCamDist - camDist) * 3 * dt;
+
+    // Shape cycling
+    cycleTimer += dt;
+    if (cycleTimer >= CYCLE_INTERVAL && morphT >= 1.0) {
+      advanceShape();
+    }
+
+    // Morph interpolation
+    if (morphT < 1.0) {
+      morphT += dt / LERP_DURATION;
+      if (morphT > 1.0) morphT = 1.0;
+      const easedT = easeInOutCubic(morphT);
+      for (let i = 0; i < NUM_PARTICLES; i++) {
+        const p = particles[i];
+        const targetX = p.fromX + (p.toX - p.fromX) * easedT;
+        const targetY = p.fromY + (p.toY - p.fromY) * easedT;
+        const targetZ = p.fromZ + (p.toZ - p.fromZ) * easedT;
+        // Apply with velocity
+        p.x += (targetX - p.x) * 8 * dt + p.vx * dt;
+        p.y += (targetY - p.y) * 8 * dt + p.vy * dt;
+        p.z += (targetZ - p.z) * 8 * dt + p.vz * dt;
+      }
+    } else {
+      // Hold shape but apply velocities and attractor
+      for (let i = 0; i < NUM_PARTICLES; i++) {
+        const p = particles[i];
+        const targetX = p.toX;
+        const targetY = p.toY;
+        const targetZ = p.toZ;
+        // Spring back to target
+        p.x += (targetX - p.x) * 3 * dt + p.vx * dt;
+        p.y += (targetY - p.y) * 3 * dt + p.vy * dt;
+        p.z += (targetZ - p.z) * 3 * dt + p.vz * dt;
+      }
+    }
+
+    // Attractor from mouse
+    if (mouseOnCanvas) {
+      for (let i = 0; i < NUM_PARTICLES; i++) {
+        const p = particles[i];
+        const dx = mouseWorldX - p.x;
+        const dy = mouseWorldY - p.y;
+        const dz = mouseWorldZ - p.z;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq < ATTRACTOR_RADIUS * ATTRACTOR_RADIUS && distSq > 1) {
+          const dist = Math.sqrt(distSq);
+          const force = (1 - dist / ATTRACTOR_RADIUS) * ATTRACTOR_STRENGTH;
+          p.vx += (dx / dist) * force;
+          p.vy += (dy / dist) * force;
+          p.vz += (dz / dist) * force;
+        }
+      }
+    }
+
+    // Dampen velocities
+    for (let i = 0; i < NUM_PARTICLES; i++) {
+      particles[i].vx *= Math.max(0, 1 - 4 * dt);
+      particles[i].vy *= Math.max(0, 1 - 4 * dt);
+      particles[i].vz *= Math.max(0, 1 - 4 * dt);
+    }
+
+    // Shape name fade
+    if (shapeNameOpacity < 1.0) {
+      shapeNameOpacity += dt * 2.5;
+      if (shapeNameOpacity > 1.0) shapeNameOpacity = 1.0;
+    }
+    document.getElementById('shape-name').textContent = shapeNameTarget;
+    document.getElementById('shape-name').style.opacity = shapeNameOpacity;
+
+    // Morph progress indicator
+    if (morphT < 1.0) {
+      const barLen = 12;
+      const filled = Math.round(morphT * barLen);
+      document.getElementById('shape-progress').textContent =
+        '[' + '='.repeat(filled) + '-'.repeat(barLen - filled) + ']';
+    } else {
+      document.getElementById('shape-progress').textContent = '';
+    }
+
+    // --- Project all particles ---
+    for (let i = 0; i < NUM_PARTICLES; i++) {
+      const p = particles[i];
+      const proj = project(p.x, p.y, p.z);
+      p.screenX = proj.x;
+      p.screenY = proj.y;
+      p.screenScale = proj.scale;
+      p.screenZ = proj.z;
+      p.visible = proj.visible;
+      // HSL hue based on angle around center
+      p.baseHue = ((Math.atan2(p.z, p.x) / Math.PI + 1) * 180 + now * 0.01) % 360;
+    }
+
+    // --- Depth sort (far first) ---
+    const sorted = [];
+    for (let i = 0; i < NUM_PARTICLES; i++) {
+      if (particles[i].visible) sorted.push(i);
+    }
+    sorted.sort(function(a, b) { return particles[b].screenZ - particles[a].screenZ; });
+
+    // --- Render ---
+
+    // Motion trail effect: semi-transparent overlay
+    ctx.fillStyle = 'rgba(5, 5, 16, 0.25)';
+    ctx.fillRect(0, 0, W, H);
+
+    // Grid
+    drawGrid();
+
+    // Connections (only between close particles, limit for performance)
+    // Use spatial bucketing or just check sorted neighbors
+    ctx.lineWidth = 0.6;
+    const connLimit = Math.min(sorted.length, 500);
+    for (let i = 0; i < connLimit; i++) {
+      const pi = sorted[i];
+      const pa = particles[pi];
+      // Check a window of nearby particles in the sorted list
+      for (let j = i + 1; j < Math.min(i + 30, connLimit); j++) {
+        const pj = sorted[j];
+        const pb = particles[pj];
+        const dx = pa.x - pb.x;
+        const dy = pa.y - pb.y;
+        const dz = pa.z - pb.z;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq < CONNECTION_DIST_SQ) {
+          const dist = Math.sqrt(dSq);
+          const alpha = (1 - dist / CONNECTION_DIST) * 0.25;
+          const avgHue = (pa.baseHue + pb.baseHue) * 0.5;
+          ctx.strokeStyle = 'hsla(' + (avgHue | 0) + ',60%,55%,' + alpha.toFixed(3) + ')';
+          ctx.beginPath();
+          ctx.moveTo(pa.screenX, pa.screenY);
+          ctx.lineTo(pb.screenX, pb.screenY);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Particles
+    for (let k = 0; k < sorted.length; k++) {
+      const p = particles[sorted[k]];
+      const size = Math.max(1, 3 * p.screenScale);
+      const glowSize = size * 3.5;
+      const alpha = Math.min(1, Math.max(0.1, 1.2 - p.screenZ / 800));
+      const hue = p.baseHue | 0;
+      const sat = 65;
+      const light = 60;
+
+      // Glow
+      if (glowSize > 1.5) {
+        const grad = ctx.createRadialGradient(p.screenX, p.screenY, 0, p.screenX, p.screenY, glowSize);
+        grad.addColorStop(0, 'hsla(' + hue + ',' + sat + '%,' + light + '%,' + (alpha * 0.6).toFixed(3) + ')');
+        grad.addColorStop(0.4, 'hsla(' + hue + ',' + sat + '%,' + light + '%,' + (alpha * 0.15).toFixed(3) + ')');
+        grad.addColorStop(1, 'hsla(' + hue + ',' + sat + '%,' + light + '%,0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(p.screenX, p.screenY, glowSize, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Core
+      ctx.fillStyle = 'hsla(' + hue + ',' + (sat + 15) + '%,' + (light + 20) + '%,' + alpha.toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(p.screenX, p.screenY, size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  requestAnimationFrame(update);
+
+})();
+</script>
+</body>
+</html>
